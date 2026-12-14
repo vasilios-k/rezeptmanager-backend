@@ -43,3 +43,6 @@ out/
 
 # Logdateien
 *.log
+
+# Rohdaten für scripts/open-prices-de.sql
+/prices.parquet

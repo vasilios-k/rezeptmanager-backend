@@ -16,6 +16,8 @@ import org.springframework.web.client.RestClient;
 import org.springframework.web.server.ResponseStatusException;
 
 import java.math.BigDecimal;
+import java.net.SocketException;
+import java.net.http.HttpTimeoutException;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.util.List;
@@ -68,6 +70,7 @@ class OpenPricesIntegrationTests {
                 ));
 
         server.expect(queryParam("product_id__in", "1"))
+                .andExpect(queryParam("location__osm_address_country_code", "DE"))
                 .andExpect(queryParam("currency", "EUR"))
                 .andExpect(queryParam("price_is_discounted", "false"))
                 .andRespond(withSuccess(
@@ -96,6 +99,7 @@ class OpenPricesIntegrationTests {
         assertEquals("Testmarkt", offer.shop());
         assertEquals("OPEN_PRICES", offer.source());
         assertTrue(result.hasMore());
+        assertFalse(result.fallback());
 
         assertSame(
                 result,
@@ -223,8 +227,65 @@ class OpenPricesIntegrationTests {
     }
 
     @Test
+    void retriesOnlyTheInterruptedPriceRequestAndUsesItsLiveResult() {
+        String product = product(1, "1000", "g");
+        expectProducts(product);
+        server.expect(queryParam("product_id__in", "1"))
+                .andRespond(withException(new SocketException("Connection reset")));
+        server.expect(queryParam("product_id__in", "1"))
+                .andRespond(withSuccess(page(1, price(
+                        10, product, "DE", "EUR", date, "1.29", false, null
+                )), MediaType.APPLICATION_JSON));
+
+        var result = service.search("Mehl", Unit.GRAM, 1);
+        assertFalse(result.fallback());
+        assertEquals(129, result.offers().getFirst().priceCents());
+    }
+
+    @Test
+    void timeoutReturnsDatedMatchingPricesOnceAndDoesNotMaskLiveRecovery() {
+        server.expect(queryParam("product_name__like", "SpAgHetti"))
+                .andRespond(withException(new HttpTimeoutException("timeout")));
+        server.expect(queryParam("product_name__like", "Spaghetti"))
+                .andRespond(withSuccess(page(1), MediaType.APPLICATION_JSON));
+
+        var backup = service.search(" SpAgHetti ", Unit.KILOGRAM, 1);
+        assertTrue(backup.fallback());
+        assertFalse(backup.hasMore());
+        assertFalse(backup.offers().isEmpty());
+        for (var item : backup.offers()) {
+            assertTrue(item.productName().toLowerCase(java.util.Locale.ROOT).contains("spaghetti"));
+            assertEquals(Unit.GRAM, item.packageUnit());
+            assertTrue(item.priceCents() > 0);
+            assertNotNull(item.priceDate());
+            assertEquals("OPEN_PRICES", item.source());
+        }
+
+        var live = service.search("Spaghetti", Unit.GRAM, 1);
+        assertFalse(live.fallback());
+        assertTrue(live.offers().isEmpty());
+    }
+
+    @Test
+    void fallbackAlsoCoversPriceEndpointOutagesButNotWrongUnitsOrLaterPages() {
+        expectProducts(product(1, "1000", "ml"));
+        server.expect(queryParam("product_id__in", "1"))
+                .andRespond(withStatus(HttpStatus.SERVICE_UNAVAILABLE));
+        server.expect(queryParam("page", "1")).andRespond(withServerError());
+        server.expect(queryParam("page", "2")).andRespond(withServerError());
+
+        var backup = service.search("Wasser", Unit.LITER, 1);
+        assertTrue(backup.fallback());
+        assertEquals(Unit.MILLILITER, backup.offers().getFirst().packageUnit());
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, assertThrows(ResponseStatusException.class,
+                () -> service.search("Spaghetti", Unit.MILLILITER, 1)).getStatusCode());
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, assertThrows(ResponseStatusException.class,
+                () -> service.search("Wasser", Unit.LITER, 2)).getStatusCode());
+    }
+
+    @Test
     void returnsAnErrorForProviderFailureOrMalformedResponses() {
-        server.expect(queryParam("product_name__like", "Mehl"))
+        server.expect(queryParam("product_name__like", "OhneDaten"))
                 .andRespond(withServerError());
 
         server.expect(queryParam("product_name__like", "Milch"))
@@ -237,7 +298,7 @@ class OpenPricesIntegrationTests {
                 HttpStatus.SERVICE_UNAVAILABLE,
                 assertThrows(
                         ResponseStatusException.class,
-                        () -> service.search("Mehl", Unit.GRAM, 1)
+                        () -> service.search("OhneDaten", Unit.GRAM, 1)
                 ).getStatusCode()
         );
 

@@ -3,6 +3,7 @@ package de.htwberlin.rezeptmanager_backend.service;
 import de.htwberlin.rezeptmanager_backend.dto.response.PriceSearchResponse;
 import de.htwberlin.rezeptmanager_backend.dto.response.ProductPriceResponse;
 import de.htwberlin.rezeptmanager_backend.integration.OpenPricesClient;
+import de.htwberlin.rezeptmanager_backend.integration.OpenPricesSnapshot;
 import de.htwberlin.rezeptmanager_backend.model.Unit;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -52,7 +53,7 @@ public class PriceService {
         if (baseUnit != Unit.GRAM
                 && baseUnit != Unit.MILLILITER
                 && baseUnit != Unit.PIECE) {
-            return new PriceSearchResponse(List.of(), page, false);
+            return new PriceSearchResponse(List.of(), page, false, false);
         }
 
         SearchKey key = new SearchKey(
@@ -70,8 +71,32 @@ public class PriceService {
             }
         }
 
-        OpenPricesClient.ApiPage<OpenPricesClient.Product> products =
-                client.searchProducts(term, page);
+        PriceSearchResponse result;
+        try {
+            result = searchLive(term, baseUnit, page);
+        } catch (ResponseStatusException failure) {
+            // A snapshot is one separate result set, never another page of the live search.
+            if (page != 1 || failure.getStatusCode() != HttpStatus.SERVICE_UNAVAILABLE) {
+                throw failure;
+            }
+            var offers = toOffers(OpenPricesSnapshot.search(term), baseUnit);
+            if (offers.isEmpty()) {
+                throw failure;
+            }
+            return new PriceSearchResponse(offers, 1, false, true);
+        }
+
+        synchronized (cache) {
+            cache.put(key, new CachedSearch(Instant.now().plusSeconds(900), result));
+            if (cache.size() > 64) {
+                cache.remove(cache.keySet().iterator().next());
+            }
+        }
+        return result;
+    }
+
+    private PriceSearchResponse searchLive(String term, Unit baseUnit, int page) {
+        var products = client.searchProducts(term, page);
 
         List<Long> ids = products.items().stream()
                 .filter(product -> product != null
@@ -82,11 +107,20 @@ public class PriceService {
                 .distinct()
                 .toList();
 
+        var prices = client.getPrices(ids).stream()
+                .filter(price -> price != null && price.product() != null
+                        && ids.contains(price.product().id()))
+                .toList();
+        boolean hasMore = products.pages() != null && page < products.pages() && page < 100;
+        return new PriceSearchResponse(toOffers(prices, baseUnit), page, hasMore, false);
+    }
+
+    private List<ProductPriceResponse> toOffers(List<OpenPricesClient.Price> prices, Unit baseUnit) {
         Map<String, ProductPriceResponse> latestByProductAndShop =
                 new HashMap<>();
 
-        for (OpenPricesClient.Price price : client.getPrices(ids)) {
-            ProductPriceResponse offer = toOffer(price, baseUnit, ids);
+        for (OpenPricesClient.Price price : prices) {
+            ProductPriceResponse offer = toOffer(price, baseUnit);
 
             if (offer == null) {
                 continue;
@@ -105,58 +139,24 @@ public class PriceService {
             );
         }
 
-        List<ProductPriceResponse> offers =
-                latestByProductAndShop.values().stream()
-                        .sorted(
-                                Comparator.comparing(
-                                                ProductPriceResponse::priceDate
-                                        )
-                                        .reversed()
-                                        .thenComparing(
-                                                ProductPriceResponse::productName
-                                        )
-                                        .thenComparing(
-                                                ProductPriceResponse::shop
-                                        )
-                        )
-                        .toList();
-
-        PriceSearchResponse result = new PriceSearchResponse(
-                offers,
-                page,
-                products.pages() != null
-                        && page < products.pages()
-                        && page < 100
-        );
-
-        synchronized (cache) {
-            cache.put(
-                    key,
-                    new CachedSearch(
-                            Instant.now().plusSeconds(900),
-                            result
-                    )
-            );
-
-            if (cache.size() > 64) {
-                cache.remove(cache.keySet().iterator().next());
-            }
-        }
-
-        return result;
+        return latestByProductAndShop.values().stream()
+                .sorted(Comparator.comparing(ProductPriceResponse::priceDate).reversed()
+                        .thenComparing(ProductPriceResponse::productName)
+                        .thenComparing(ProductPriceResponse::shop))
+                .limit(100)
+                .toList();
     }
 
     private ProductPriceResponse toOffer(
             OpenPricesClient.Price price,
-            Unit unit,
-            List<Long> ids
+            Unit unit
     ) {
         if (price == null
                 || price.id() == null
                 || price.product() == null
                 || price.location() == null
                 || price.location().id() == null
-                || !ids.contains(price.product().id())
+                || price.product().id() == null || price.product().id() <= 0
                 || !"off".equals(price.product().source())
                 || !"PRODUCT".equals(price.type())
                 || !"EUR".equals(price.currency())
