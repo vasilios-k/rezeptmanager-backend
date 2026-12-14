@@ -73,7 +73,7 @@ https://rezeptmanager-backend.onrender.com
 
 | Methode | Route | Funktion | Erfolgsstatus | Anmeldung |
 |---|---|---|---|---|
-| GET | `/api/health` | Erreichbarkeit prüfen | 200 | Öffentlich |
+| GET | `/` und `/api/health` | Erreichbarkeit prüfen (`{"status":"UP"}`) | 200 | Öffentlich |
 | GET | `/api/recipes` | Eigene Rezepte auflisten | 200 | Erforderlich |
 | GET | `/api/recipes/{id}` | Eigenes Rezept laden | 200 | Erforderlich |
 | POST | `/api/recipes` | Rezept anlegen | 201 | Erforderlich |

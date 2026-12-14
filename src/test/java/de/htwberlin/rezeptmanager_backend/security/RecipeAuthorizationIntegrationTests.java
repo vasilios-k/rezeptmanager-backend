@@ -71,10 +71,12 @@ class RecipeAuthorizationIntegrationTests {
     private IngredientRepository ingredientRepository;
 
     @Test
-    void healthRemainsPublic() throws Exception {
-        mvc.perform(get("/api/health"))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$.status").value("UP"));
+    void rootAndHealthReturnPublicStatus() throws Exception {
+        for (String path : List.of("/", "/api/health")) {
+            mvc.perform(get(path))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.status").value("UP"));
+        }
     }
 
     @Test
