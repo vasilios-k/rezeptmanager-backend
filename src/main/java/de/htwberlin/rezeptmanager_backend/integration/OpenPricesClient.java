@@ -6,16 +6,22 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.HttpStatus;
-import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.stereotype.Component;
+import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
+import org.springframework.web.client.RestClientResponseException;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.io.InterruptedIOException;
 import java.math.BigDecimal;
+import java.net.http.HttpClient;
+import java.net.http.HttpTimeoutException;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.util.List;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 @Component
@@ -27,11 +33,11 @@ public class OpenPricesClient {
     private final RestClient client;
 
     public OpenPricesClient() {
-        SimpleClientHttpRequestFactory factory =
-                new SimpleClientHttpRequestFactory();
-
-        factory.setConnectTimeout(Duration.ofSeconds(5));
-        factory.setReadTimeout(Duration.ofSeconds(25));
+        HttpClient http = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(3))
+                .build();
+        var factory = new JdkClientHttpRequestFactory(http);
+        factory.setReadTimeout(Duration.ofSeconds(7));
 
         client = RestClient.builder()
                 .baseUrl("https://prices.openfoodfacts.org/api/v1")
@@ -49,22 +55,16 @@ public class OpenPricesClient {
     }
 
     public ApiPage<Product> searchProducts(String query, int page) {
-        try {
-            ApiPage<Product> result = client.get()
-                    .uri(builder -> builder.path("/products")
-                            .queryParam("product_name__like", "{query}")
-                            .queryParam("price_count__gte", 1)
-                            .queryParam("source", "off")
-                            .queryParam("size", 20)
-                            .queryParam("page", page)
-                            .build(query))
-                    .retrieve()
-                    .body(new ParameterizedTypeReference<>() {});
-
-            return requirePage(result);
-        } catch (RestClientException error) {
-            throw unavailable(error);
-        }
+        return fetch("products", () -> client.get()
+                .uri(builder -> builder.path("/products")
+                        .queryParam("product_name__like", "{query}")
+                        .queryParam("price_count__gte", 1)
+                        .queryParam("source", "off")
+                        .queryParam("size", 20)
+                        .queryParam("page", page)
+                        .build(query))
+                .retrieve()
+                .body(new ParameterizedTypeReference<ApiPage<Product>>() {}));
     }
 
     public List<Price> getPrices(List<Long> productIds) {
@@ -76,27 +76,49 @@ public class OpenPricesClient {
                 .map(String::valueOf)
                 .collect(Collectors.joining(","));
 
-        try {
-            ApiPage<Price> result = client.get()
-                    .uri(builder -> builder.path("/prices")
-                            .queryParam("product_id__in", ids)
-                            .queryParam("currency", "EUR")
-                            .queryParam("type", "PRODUCT")
-                            .queryParam("price_is_discounted", false)
-                            .queryParam("duplicate_of__isnull", true)
-                            .queryParam("order_by", "-date")
-                            .queryParam("size", 100)
-                            .build())
-                    .retrieve()
-                    .body(new ParameterizedTypeReference<>() {});
+        return fetch("prices", () -> client.get()
+                .uri(builder -> builder.path("/prices")
+                        .queryParam("product_id__in", ids)
+                        .queryParam("location__osm_address_country_code", "DE")
+                        .queryParam("currency", "EUR")
+                        .queryParam("type", "PRODUCT")
+                        .queryParam("price_is_discounted", false)
+                        .queryParam("duplicate_of__isnull", true)
+                        .queryParam("order_by", "-date")
+                        .queryParam("size", 100)
+                        .build())
+                .retrieve()
+                .body(new ParameterizedTypeReference<ApiPage<Price>>() {})).items();
+    }
 
-            return requirePage(result).items();
-        } catch (RestClientException error) {
-            throw unavailable(error);
+    private <T> T retryConnectionOnce(Supplier<T> request) {
+        try {
+            return request.get();
+        } catch (ResourceAccessException failure) {
+            // A full timeout should not make users wait through a second timeout.
+            Throwable cause = failure.getMostSpecificCause();
+            if (Thread.currentThread().isInterrupted()
+                    || cause instanceof HttpTimeoutException
+                    || cause instanceof InterruptedIOException) {
+                throw failure;
+            }
+            return request.get();
         }
     }
 
-    private <T> ApiPage<T> requirePage(ApiPage<T> page) {
+    private <T> ApiPage<T> fetch(String endpoint, Supplier<ApiPage<T>> request) {
+        ApiPage<T> page;
+        try {
+            page = retryConnectionOnce(request);
+        } catch (RestClientException error) {
+            String reason = error instanceof RestClientResponseException response
+                    ? response.getStatusCode().toString()
+                    : error.getMostSpecificCause().getClass().getSimpleName();
+            log.warn("Open Prices /{} fehlgeschlagen: {}", endpoint, reason);
+            throw new ResponseStatusException(HttpStatus.SERVICE_UNAVAILABLE,
+                    "Der Preisdienst ist gerade nicht erreichbar. Bitte später erneut versuchen.", error);
+        }
+
         if (page == null || page.items() == null) {
             throw new ResponseStatusException(
                     HttpStatus.BAD_GATEWAY,
@@ -105,19 +127,6 @@ public class OpenPricesClient {
         }
 
         return page;
-    }
-
-    private ResponseStatusException unavailable(RestClientException error) {
-        log.warn(
-                "Open Prices ist nicht erreichbar: {}",
-                error.getClass().getSimpleName()
-        );
-
-        return new ResponseStatusException(
-                HttpStatus.SERVICE_UNAVAILABLE,
-                "Der Preisdienst ist gerade nicht erreichbar. Bitte später erneut versuchen.",
-                error
-        );
     }
 
     @JsonIgnoreProperties(ignoreUnknown = true)

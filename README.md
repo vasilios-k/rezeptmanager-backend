@@ -326,7 +326,7 @@ Unter Linux oder macOS:
 bash ./gradlew clean build
 ```
 
-Die Testsuite umfasst 46 Tests.
+Die Testsuite umfasst 49 Tests.
 
 Die Datenbanktests verwenden das Profil `test` mit einer H2-Datenbank
 im PostgreSQL-Modus. Antworten des externen Preisdienstes werden in
@@ -392,10 +392,27 @@ Die PostgreSQL-Verbindung und Auth0-Konfiguration werden in Render
 Die externe Datenquelle ist
 [Open Prices / Open Food Facts](https://prices.openfoodfacts.org/).
 
-Suchergebnisse werden vorübergehend im Arbeitsspeicher
-zwischengespeichert. Preisbeobachtungen können veraltet sein oder für
-einzelne Zutaten fehlen. Das Frontend ermöglicht deshalb auch die
-Eingabe eigener Preise.
+Erfolgreiche Abfragen bleiben 15 Minuten im Arbeitsspeicher. Die Preisabfrage
+filtert schon bei Open Prices auf Deutschland. Pro Abruf gelten 3 Sekunden
+Verbindungs- und 7 Sekunden Lesezeitlimit. Bei einem Verbindungsabbruch wird
+nur der betroffene GET einmal wiederholt, bei einem Timeout oder HTTP-Fehler
+gibt es keine Wiederholung.
+
+Ist der Anbieter nicht erreichbar, kann die erste Seite passende, datierte
+Vergleichspreise liefern (`fallback: true`, `hasMore: false`). Dafür gelten
+dieselben Einheiten- und Preisregeln. Die nächste Suche versucht wieder die
+reguläre Abfrage. Bei fehlenden Vergleichspreisen oder auf Folgeseiten bleibt
+der Fehler sichtbar. Eine erfolgreiche leere Antwort bleibt leer. Preise
+können veraltet sein oder fehlen und lassen sich auch manuell eintragen.
+
+Der komprimierte Auszug `src/main/resources/open-prices-de.json.gz` stammt aus
+[Open Prices / Open Food Facts, Stand 12.12.2026](https://huggingface.co/datasets/openfoodfacts/open-prices/tree/d86ea0485ad98b3f620b955f98ebfd29a532ab5b)
+und steht unter der [Open Database License 1.0](https://opendatacommons.org/licenses/odbl/1-0/).
+Er enthält je Produkt und Filiale die letzte deutsche Normalpreisbeobachtung
+aus den 90 Tagen bis zum Stichtag. Zum Aktualisieren `prices.parquet` im
+Projektverzeichnis ablegen, den Stichtag in `scripts/open-prices-de.sql` anpassen
+und `duckdb < scripts/open-prices-de.sql` ausführen. Die Quelldatei gehört
+nicht ins Repository. Der Server benötigt zur Laufzeit kein DuckDB.
 
 Bei einem kostenlosen Render-Web-Service kann der erste Aufruf nach
 einer Pause länger dauern, weil der Dienst zunächst starten muss.

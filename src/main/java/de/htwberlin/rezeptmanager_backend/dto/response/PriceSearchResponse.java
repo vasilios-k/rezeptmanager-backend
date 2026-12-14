@@ -5,6 +5,7 @@ import java.util.List;
 public record PriceSearchResponse(
         List<ProductPriceResponse> offers,
         int page,
-        boolean hasMore
+        boolean hasMore,
+        boolean fallback
 ) {
 }
